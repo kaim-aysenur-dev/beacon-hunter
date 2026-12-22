@@ -37,3 +37,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.description=Find command-and-control beacons in Zeek logs
             org.opencontainers.image.licenses=MIT
+      - name: Run the published image
+        run: >
+          docker run --rm --entrypoint sh ghcr.io/${{ github.repository }}:latest -c
+          "cd /tmp && python /app/beacon.py simulate conn.log && python /app/beacon.py score conn.log"
