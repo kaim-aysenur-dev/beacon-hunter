@@ -69,7 +69,8 @@ python beacon.py score /path/to/conn.log --top 20
 Or without installing Python packages:
 
 ```
-docker run --rm -v "$PWD:/logs:ro" ghcr.io/kaim-aysenur-dev/beacon-hunter score /logs/conn.log
+docker build -t beacon-hunter .
+docker run --rm -v "$PWD:/logs:ro" beacon-hunter score /logs/conn.log
 ```
 
 ## Test
