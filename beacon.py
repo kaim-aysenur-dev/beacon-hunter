@@ -14,8 +14,11 @@ from collections import defaultdict
 import numpy as np
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import average_precision_score
+from sklearn.model_selection import KFold
 
 MIN_CONNECTIONS = 12  # fewer than this says nothing about rhythm
+MIN_PAIRS = 20  # the model learns what is normal from the log itself, so it needs some of it
+MIN_WINDOW = 600  # seconds the log must cover
 DAY = 86400
 FEATURES = ["jitter", "on_beat", "size_spread", "reply_spread", "hours_active", "log_count", "log_interval", "prevalence"]
 COLUMNS = ["ts", "id.orig_h", "id.resp_h", "id.resp_p", "orig_bytes", "resp_bytes"]
@@ -63,6 +66,22 @@ def _spread(values):
     return float(min(np.median(np.abs(values - middle)) / middle, 5)) if middle > 0 else 0.0
 
 
+def describe(ts, out, back, prevalence):
+    """One feature row. The connections must be in time order."""
+    gaps = np.diff(ts)
+    middle = float(np.median(gaps))
+    return [
+        _spread(gaps),
+        float(np.mean(np.abs(gaps - middle) <= 0.25 * middle)) if middle > 0 else 0.0,
+        _spread(out),
+        _spread(back),
+        len(set((ts // 3600 % 24).astype(int))) / 24,
+        math.log10(len(ts)),
+        math.log10(max(middle, 0.1)),
+        prevalence,
+    ]
+
+
 def features(connections):
     """Turn connections into one feature row per (source, destination, port)."""
     pairs, sources, visitors = defaultdict(list), set(), defaultdict(set)
@@ -74,20 +93,8 @@ def features(connections):
     for key, seen in pairs.items():
         if len(seen) < MIN_CONNECTIONS:
             continue
-        ts, out, back = np.array(sorted(seen)).T
-        gaps = np.diff(ts)
-        middle = float(np.median(gaps))
         keys.append(key)
-        rows.append([
-            _spread(gaps),
-            float(np.mean(np.abs(gaps - middle) <= 0.25 * middle)) if middle > 0 else 0.0,
-            _spread(out),
-            _spread(back),
-            len(set((ts // 3600 % 24).astype(int))) / 24,
-            math.log10(len(ts)),
-            math.log10(max(middle, 0.1)),
-            len(visitors[key[1]]) / len(sources),
-        ])
+        rows.append(describe(*np.array(sorted(seen)).T, len(visitors[key[1]]) / len(sources)))
     return keys, np.array(rows).reshape(-1, len(FEATURES))
 
 
@@ -139,22 +146,54 @@ def simulate(seed, hosts=30, beacon_jitter=(0.0, 0.5)):
     return log, bad
 
 
-def dataset(seeds, **options):
-    rows, labels, network = [], [], []
-    for seed in seeds:
-        log, bad = simulate(seed, **options)
-        keys, x = features(log)
-        rows.append(x)
-        labels += [key in bad for key in keys]
-        network += [seed] * len(keys)
-    return np.vstack(rows), np.array(labels), np.array(network)
-
-
 # --- detecting ---------------------------------------------------------------
 
-def train(seeds=range(50)):
-    x, y, _ = dataset(seeds)
-    return RandomForestClassifier(300, min_samples_leaf=3, class_weight="balanced_subsample", random_state=0, n_jobs=-1).fit(x, y)
+def imitate(rng, start, end, sources):
+    """One made-up beacon, as a feature row: what an implant in this log could look like."""
+    window = end - start
+    while True:
+        interval = 10 ** rng.uniform(1, math.log10(max(min(3600, window / 13), 11)))
+        first = start + rng.uniform(0, 0.5) * window
+        last = min(end, first + rng.uniform(0.3, 1) * window)
+        jitter = rng.choice([0, rng.uniform(0, 0.05), rng.uniform(0, 0.5)])  # many real implants use none at all
+        drop = rng.choice([0, rng.uniform(0, 0.15)])
+        noise = rng.choice([0, rng.uniform(0, 0.05), rng.uniform(0, 0.25)])
+        reply_noise = rng.choice([0, noise, rng.uniform(0, 0.25)])
+        size, reply = 10 ** rng.uniform(2.2, 3.5), 10 ** rng.uniform(2, 4)
+        planned = int((last - first) / interval) + 1
+        ts = first + np.cumsum(interval * rng.uniform(1 - jitter, 1 + jitter, planned))
+        ts = ts[(ts < last) & (rng.random(planned) >= drop)]
+        n = len(ts)
+        if n < MIN_CONNECTIONS:
+            continue
+        out = size * rng.uniform(1 - noise, 1 + noise, n)
+        back = reply * rng.uniform(1 - reply_noise, 1 + reply_noise, n)
+        task = rng.random(n) < rng.choice([0, 0.04])
+        out[task] *= rng.uniform(2, 30)
+        back[task] *= rng.uniform(2, 30)
+        return describe(ts, out.round(), back.round(), rng.integers(1, 4) / sources)
+
+
+def rank(connections, imitations=600):
+    """Return keys, features and scores. The model learns to tell made-up beacons from this log's own traffic.
+
+    Each pair is scored by a model that did not see it, so a real beacon is not learned as normal.
+    """
+    connections = list(connections)
+    keys, x = features(connections)
+    if len(keys) < MIN_PAIRS:
+        raise ValueError(f"only {len(keys)} pairs of machines talked at least {MIN_CONNECTIONS} times; at least {MIN_PAIRS} are needed")
+    times = [c[0] for c in connections]
+    if max(times) - min(times) < MIN_WINDOW:
+        raise ValueError(f"the log covers less than {MIN_WINDOW // 60} minutes")
+    rng, sources = np.random.default_rng(0), len({c[1] for c in connections})
+    fake = np.array([imitate(rng, min(times), max(times), sources) for _ in range(imitations)])
+    scores = np.zeros(len(keys))
+    for seen, held_out in KFold(5, shuffle=True, random_state=0).split(x):
+        forest = RandomForestClassifier(300, min_samples_leaf=3, class_weight="balanced_subsample", random_state=0, n_jobs=-1)
+        forest.fit(np.vstack([x[seen], fake]), np.repeat([0, 1], [len(seen), len(fake)]))
+        scores[held_out] = forest.predict_proba(x[held_out])[:, 1]
+    return keys, x, scores
 
 
 def rule(x):
@@ -168,25 +207,28 @@ def caught_in_top(scores, y, network, k):
     return hit / y.sum()
 
 
-def evaluate():
-    model = train()
-    tests = [("jitter 0-50%, as in training", (0.0, 0.5)), ("jitter 0-15%, same as honest software", (0.0, 0.15)),
-             ("jitter 50-90%, never seen in training", (0.5, 0.9))]
-    print(f"{'beacons in unseen networks':40}{'method':8}{'avg precision':>15}{'in top 5':>10}{'in top 10':>11}")
+def evaluate(seeds=range(1000, 1025)):
+    tests = [("jitter 0-50%", (0.0, 0.5)), ("jitter 0-15%, same as honest software", (0.0, 0.15)), ("jitter 50-90%", (0.5, 0.9))]
+    print(f"{'beacons in simulated networks':40}{'method':8}{'avg precision':>15}{'in top 5':>10}{'in top 10':>11}")
     for title, jitter in tests:
-        x, y, network = dataset(range(1000, 1025), beacon_jitter=jitter)
-        for name, s in (("rule", rule(x)), ("model", model.predict_proba(x)[:, 1])):
+        x, y, scores, network = measure(seeds, jitter)
+        for name, s in (("rule", rule(x)), ("model", scores)):
             print(f"{title:40}{name:8}{average_precision_score(y, s):15.2f}"
                   f"{caught_in_top(s, y, network, 5):10.0%}{caught_in_top(s, y, network, 10):11.0%}")
-    print("\nwhat the model leans on:", ", ".join(
-        f"{FEATURES[i]} {model.feature_importances_[i]:.0%}" for i in np.argsort(-model.feature_importances_)))
+
+
+def measure(seeds, jitter=(0.0, 0.5)):
+    """Rank simulated networks. Returns features, truth, scores and the network each pair belongs to."""
+    parts = []
+    for seed in seeds:
+        log, bad = simulate(seed, beacon_jitter=jitter)
+        keys, x, scores = rank(log)
+        parts.append((x, [key in bad for key in keys], scores, [seed] * len(keys)))
+    return tuple(np.concatenate(part) for part in zip(*parts))
 
 
 def score(path, top):
-    keys, x = features(read_zeek(path))
-    if not keys:
-        sys.exit(f"No pair of machines in {path} talked at least {MIN_CONNECTIONS} times.")
-    s = train().predict_proba(x)[:, 1]
+    keys, x, s = rank(read_zeek(path))
     print(f"{'score':>5}  {'source':16}{'destination':28}{'port':6}{'count':>6}{'every':>9}{'jitter':>8}{'seen by':>9}")
     for i in np.argsort(-s, kind="stable")[:top]:
         f = dict(zip(FEATURES, x[i]))

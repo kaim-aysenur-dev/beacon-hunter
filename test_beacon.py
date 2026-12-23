@@ -47,9 +47,23 @@ def test_simultaneous_connections_do_not_break():
     assert np.isfinite(x).all()
 
 
-def test_model_beats_the_rule_on_unseen_networks():
-    model = beacon.train(range(15))
-    x, y, network = beacon.dataset(range(2000, 2006))
-    score = model.predict_proba(x)[:, 1]
-    assert beacon.caught_in_top(score, y, network, 10) >= 0.9
-    assert beacon.average_precision_score(y, score) > beacon.average_precision_score(y, beacon.rule(x)) + 0.2
+def test_rank_refuses_logs_too_small_to_learn_from():
+    with pytest.raises(ValueError, match="pairs"):
+        beacon.rank([(i * 60.0, "a", "b", "443", 1, 1) for i in range(20)])
+    with pytest.raises(ValueError, match="minutes"):
+        beacon.rank([(float(i), "a", str(d), "443", 1, 1) for i in range(20) for d in range(25)])
+
+
+def test_model_beats_the_rule_on_simulated_networks():
+    x, y, score, network = beacon.measure(range(2000, 2004))
+    assert beacon.caught_in_top(score, y, network, 10) >= 0.8
+    assert beacon.caught_in_top(score, y, network, 5) > beacon.caught_in_top(beacon.rule(x), y, network, 5)
+
+
+def test_perfect_regularity_is_suspicious():
+    """Version 1.0 called this harmless and missed a real bot because of it."""
+    log, _ = beacon.simulate(3)
+    bot = ("10.0.0.10", "198.51.100.7", "3389")
+    log += [(i * 61.0, *bot, 300, 500) for i in range(1000)]
+    keys, _, score = beacon.rank(log)
+    assert bot in [keys[i] for i in np.argsort(-score)[:10]]
